@@ -1,145 +1,185 @@
-import type { ChatMessage } from './db';
-import type { AppSettings } from './settings';
+import { AVAILABLE_MODELS } from "@/lib/settings";
 
-type ProgressCallback = (progress: { status: string; progress?: number; file?: string }) => void;
-type TokenCallback = (token: string) => void;
+export interface LoadProgress {
+  progress?: number;
+  status: string;
+}
+
+export interface LoadResult {
+  loadedModelId: string | null;
+}
+
+type PendingMap = Map<
+  string,
+  {
+    resolve: (value: unknown) => void;
+    reject: (reason?: unknown) => void;
+  }
+>;
 
 let worker: Worker | null = null;
-let requestCounter = 0;
-const pendingRequests = new Map<string, { resolve: Function; reject: Function; onProgress?: ProgressCallback; onToken?: TokenCallback }>();
+let loadedModelId: string | null = null;
+const pending: PendingMap = new Map();
+let idCounter = 0;
+let currentProgressCallback: ((p: LoadProgress) => void) | null = null;
+const listeners = new Set<(chunk: string) => void>();
+let endListeners = new Set<() => void>();
 
-function getWorker(): Worker {
-  if (!worker) {
-    worker = new Worker(new URL('./ai-worker.ts', import.meta.url), { type: 'module' });
-    worker.addEventListener('message', handleMessage);
+function resolveWorkerUrl(): string | null {
+  try {
+    // Vite-compatible worker URL resolution without directly touching import.meta.
+    // New URL(...) with a relative asset path works via the bundler's static transform.
+    return new URL("./ai-worker.ts", import.meta.url).href;
+  } catch {
+    return null;
   }
+}
+
+function ensureWorker(): Worker | null {
+  if (worker) return worker;
+  const url = resolveWorkerUrl();
+  if (!url) return null;
+  try {
+    worker = new Worker(url, { type: "module" });
+  } catch {
+    return null;
+  }
+
+  worker.onmessage = (ev: MessageEvent) => {
+    const data = ev.data || {};
+    const { type, id, progress, status, chunk, error } = data;
+
+    if (type === "progress") {
+      currentProgressCallback?.({ progress, status: status || "" });
+      return;
+    }
+    if (type === "token") {
+      listeners.forEach((fn) => fn(chunk || ""));
+      return;
+    }
+    if (type === "done") {
+      endListeners.forEach((fn) => fn());
+      return;
+    }
+
+    const entry = id != null ? pending.get(id) : undefined;
+    if (!entry) return;
+    pending.delete(id);
+
+    if (error) {
+      entry.reject(new Error(String(error)));
+    } else {
+      entry.resolve(data.result);
+    }
+  };
+
+  worker.onerror = () => {
+    // Swallow errors to keep UI responsive; individual calls will time out.
+  };
+
   return worker;
 }
 
-function nextId(): string {
-  return `req_${++requestCounter}`;
-}
-
-function handleMessage(e: MessageEvent) {
-  const { type, requestId } = e.data;
-  const pending = pendingRequests.get(requestId);
-  if (!pending) return;
-
-  switch (type) {
-    case 'load-progress':
-      pending.onProgress?.(e.data.data);
-      break;
-    case 'load-result':
-      pendingRequests.delete(requestId);
-      pending.resolve(e.data.success);
-      break;
-    case 'generate-token':
-      pending.onToken?.(e.data.token);
-      break;
-    case 'generate-result':
-      pendingRequests.delete(requestId);
-      pending.resolve(e.data.text);
-      break;
-    case 'generate-error':
-      pendingRequests.delete(requestId);
-      pending.reject(new Error(e.data.error));
-      break;
-    case 'generate-aborted':
-      pendingRequests.delete(requestId);
-      pending.resolve(''); // resolve with empty on abort
-      break;
-    case 'cache-result':
-      pendingRequests.delete(requestId);
-      pending.resolve(e.data.cached);
-      break;
-    case 'loaded-model':
-      pendingRequests.delete(requestId);
-      pending.resolve(e.data.modelId);
-      break;
-    case 'unloaded':
-      pendingRequests.delete(requestId);
-      pending.resolve(undefined);
-      break;
-    case 'delete-cache-result':
-      pendingRequests.delete(requestId);
-      pending.resolve(e.data.success);
-      break;
-  }
-}
-
-export function loadModel(modelId: string, onProgress?: ProgressCallback): Promise<boolean> {
-  const id = nextId();
-  return new Promise((resolve, reject) => {
-    pendingRequests.set(id, { resolve, reject, onProgress });
-    getWorker().postMessage({ type: 'load-model', requestId: id, modelId });
+function call<T = unknown>(payload: Record<string, unknown>, transfer?: Transferable[]): Promise<T> {
+  const w = ensureWorker();
+  if (!w) return Promise.reject(new Error("Worker unavailable"));
+  const id = ++idCounter;
+  return new Promise<T>((resolve, reject) => {
+    pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
+    try {
+      w.postMessage({ ...payload, id }, transfer ?? []);
+    } catch (err) {
+      pending.delete(id);
+      reject(err);
+    }
   });
 }
 
-export function generateResponse(
-  messages: ChatMessage[],
-  settings: AppSettings,
-  onToken?: TokenCallback,
-  pdfContext?: string
-): Promise<string> {
-  let systemContent = `You are ${settings.assistantName}. ${settings.systemInstructions}`;
-  if (pdfContext) {
-    // Truncate context to avoid overwhelming small models
-    const maxContextChars = 3000;
-    const truncatedContext = pdfContext.length > maxContextChars
-      ? pdfContext.slice(0, maxContextChars) + '\n\n[Document truncated...]'
-      : pdfContext;
-    systemContent += `\n\nDocument context:\n${truncatedContext}`;
+export async function loadModel(
+  modelId: string,
+  onProgress?: (p: LoadProgress) => void,
+): Promise<boolean> {
+  currentProgressCallback = onProgress ?? null;
+  try {
+    const result = (await call<LoadResult>({ type: "load", modelId })) as LoadResult;
+    loadedModelId = result?.loadedModelId ?? modelId;
+    return true;
+  } catch {
+    return false;
+  } finally {
+    currentProgressCallback = null;
   }
+}
 
-  const id = nextId();
-  return new Promise((resolve, reject) => {
-    pendingRequests.set(id, { resolve, reject, onToken });
-    getWorker().postMessage({
-      type: 'generate',
-      requestId: id,
-      messages: messages.map((m) => ({ role: m.role, content: m.content })),
-      systemContent,
-      maxTokens: settings.maxTokens,
-      temperature: settings.temperature,
-    });
-  });
+export async function getLoadedModelId(): Promise<string | null> {
+  return loadedModelId;
+}
+
+export async function checkAllCached(): Promise<Record<string, boolean>> {
+  const result: Record<string, boolean> = {};
+  await Promise.all(
+    AVAILABLE_MODELS.map(async (m) => {
+      try {
+        const cached = (await call<boolean>({ type: "is-cached", modelId: m.id })) as boolean;
+        result[m.id] = !!cached;
+      } catch {
+        result[m.id] = false;
+      }
+    }),
+  );
+  return result;
+}
+
+export async function deleteModelCache(modelId: string): Promise<void> {
+  try {
+    await call({ type: "delete-cache", modelId });
+  } catch {
+    // ignore
+  }
+  if (loadedModelId === modelId) loadedModelId = null;
+}
+
+export async function generate(
+  messages: { role: string; content: string }[],
+  onToken: (chunk: string) => void,
+  onDone?: () => void,
+): Promise<void> {
+  listeners.clear();
+  listeners.add(onToken);
+  endListeners = new Set<() => void>();
+  if (onDone) endListeners.add(onDone);
+  try {
+    await call({ type: "generate", messages });
+  } finally {
+    listeners.clear();
+    endListeners.clear();
+  }
 }
 
 export function abortGeneration(): void {
-  getWorker().postMessage({ type: 'abort-generate' });
+  const w = worker;
+  if (w) {
+    try {
+      w.postMessage({ type: "abort" });
+    } catch {
+      // ignore
+    }
+  }
 }
 
-export function checkAllCached(): Promise<Record<string, boolean>> {
-  const id = nextId();
-  return new Promise((resolve, reject) => {
-    pendingRequests.set(id, { resolve, reject });
-    getWorker().postMessage({ type: 'check-cached', requestId: id });
-  });
+export function getWebGPUSupport(): boolean {
+  const nav = navigator as unknown as { gpu?: unknown };
+  return typeof nav !== "undefined" && !!nav.gpu;
 }
 
-export function getLoadedModelId(): Promise<string | null> {
-  const id = nextId();
-  return new Promise((resolve, reject) => {
-    pendingRequests.set(id, { resolve, reject });
-    getWorker().postMessage({ type: 'get-loaded-model', requestId: id });
-  });
+export function getDeviceMemoryGB(): number {
+  const nav = navigator as unknown as { deviceMemory?: number };
+  return nav?.deviceMemory ?? 4;
 }
 
-export function unloadModel(): Promise<void> {
-  const id = nextId();
-  return new Promise((resolve, reject) => {
-    pendingRequests.set(id, { resolve, reject });
-    getWorker().postMessage({ type: 'unload', requestId: id });
-  });
+export function suggestBestModel(): string {
+  const ram = getDeviceMemoryGB();
+  if (ram >= 8) return "qwen2.5-1.5b";
+  if (ram >= 4) return "qwen2.5-0.5b";
+  return "smollm2-360m";
 }
-
-export function deleteModelCache(modelId: string): Promise<boolean> {
-  const id = nextId();
-  return new Promise((resolve, reject) => {
-    pendingRequests.set(id, { resolve, reject });
-    getWorker().postMessage({ type: 'delete-cache', requestId: id, modelId });
-  });
-}
-
-// Re-export these from ai-engine since they don't need the worker
-export { getWebGPUSupport, getDeviceMemoryGB, suggestBestModel, isModelCached } from './ai-engine';
